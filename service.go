@@ -6,6 +6,7 @@ package subscriptions
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,9 +109,10 @@ type Service struct {
 	cfg       Config
 	catalog   *PlanCatalog
 	timings   StateMachineTimings
-	store     Store
-	userLocks *userLockMap
-	nowFn     func() time.Time
+	store         Store
+	userLocks     *userLockMap
+	nowFn         func() time.Time
+	reservationSeq atomic.Uint64
 }
 
 // New creates a new subscriptions Laravel package.
@@ -320,6 +322,9 @@ func (s *Service) RecordSyncFailure(ctx context.Context, userID, message string,
 	sanitized := sanitizeSyncError(message)
 	timings := s.Timings()
 
+	unlock := s.userLocks.lock(uid)
+	defer unlock()
+
 	s.mu.RLock()
 	store := s.store
 	s.mu.RUnlock()
@@ -370,7 +375,7 @@ func (s *Service) SyncPlanAt(ctx context.Context, userID string, gateway PlanGat
 		observed, err := observeGateway(ctx, gateway, uid, previous)
 		if err != nil {
 			_ = s.RecordSyncFailure(ctx, uid, err.Error(), nowSecs)
-			return nil, wrapError(ErrProviderError, err.Error(), err)
+			return nil, wrapError(ErrProviderError, "", err)
 		}
 
 		unlock := s.userLocks.lock(uid)
@@ -515,10 +520,14 @@ func (s *Service) ReserveCheckoutAt(
 
 	// Phase 1: Atomically check/reuse/reserve.
 	var reusedURL string
+	resID := strconv.FormatUint(s.reservationSeq.Add(1), 10)
 	unlock := s.userLocks.lock(uid)
 	_, err = store.UpdateEntitlement(ctx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
 		if current != nil {
-			if current.SubscriptionID != "" || EvaluateEntitlement(current, catalog, nowSecs).Kind != StateFree {
+			if EvaluateEntitlement(current, catalog, nowSecs).Kind != StateFree {
+				return nil, ErrAlreadySubscribed
+			}
+			if current.SubscriptionID != "" {
 				return nil, ErrAlreadySubscribed
 			}
 			if current.CheckoutURL != "" && current.CheckoutExpiresAt != nil && *current.CheckoutExpiresAt > nowSecs {
@@ -544,6 +553,7 @@ func (s *Service) ReserveCheckoutAt(
 		next.CheckoutID = ""
 		next.CheckoutURL = ""
 		next.CheckoutExpiresAt = nil
+		next.CheckoutReservationID = resID
 		return &next, nil
 	})
 	unlock()
@@ -555,18 +565,32 @@ func (s *Service) ReserveCheckoutAt(
 		return CheckoutReservationResult{URL: reusedURL, Reused: true}, nil
 	}
 
+	matchesReservation := func(current *PlanEntitlementRecord) bool {
+		if current == nil || current.SubscriptionID != "" || current.CheckoutID != "" {
+			return false
+		}
+		if current.CheckoutPendingAt == nil || *current.CheckoutPendingAt != nowSecs || current.CheckoutPlan != slug {
+			return false
+		}
+		if current.CheckoutReservationID != "" && current.CheckoutReservationID != resID {
+			return false
+		}
+		return true
+	}
+
 	// Phase 2: Invoke provider outside any lock.
 	created, err := create(ctx)
 	if err != nil {
 		var coErr *CheckoutCreateError
 		if errors.As(err, &coErr) && coErr.Kind == CheckoutErrRejected {
-			// Authoritative rejection -> release pending reservation.
+			// Authoritative rejection -> release only our own pending reservation.
 			unlock2 := s.userLocks.lock(uid)
 			_, _ = store.UpdateEntitlement(ctx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
-				if current != nil && current.CheckoutID == "" {
+				if matchesReservation(current) {
 					next := cloneRecord(*current)
 					next.CheckoutPendingAt = nil
 					next.CheckoutPlan = ""
+					next.CheckoutReservationID = ""
 					return &next, nil
 				}
 				return nil, nil
@@ -574,14 +598,16 @@ func (s *Service) ReserveCheckoutAt(
 			unlock2()
 			return CheckoutReservationResult{}, wrapError(ErrCheckoutRejected, coErr.Reason, err)
 		}
-		// Uncertain error -> preserve CheckoutPendingAt for recovery sync.
-		return CheckoutReservationResult{}, wrapError(ErrCheckoutUncertain, err.Error(), err)
+		// Uncertain error -> preserve CheckoutPendingAt for recovery sync without leaking raw provider error details.
+		return CheckoutReservationResult{}, wrapError(ErrCheckoutUncertain, "", err)
 	}
 
-	// Phase 3: Transition Reserved -> Open.
+	// Phase 3: Transition Reserved -> Open only if our reservation is still active.
+	var superseded bool
 	unlock3 := s.userLocks.lock(uid)
 	_, err = store.UpdateEntitlement(ctx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
-		if current == nil {
+		if !matchesReservation(current) {
+			superseded = true
 			return nil, nil
 		}
 		next := cloneRecord(*current)
@@ -589,11 +615,15 @@ func (s *Service) ReserveCheckoutAt(
 		next.CheckoutURL = created.URL
 		exp := created.ExpiresAt
 		next.CheckoutExpiresAt = &exp
+		next.CheckoutReservationID = ""
 		return &next, nil
 	})
 	unlock3()
 	if err != nil {
 		return CheckoutReservationResult{}, wrapError(ErrStorage, "", err)
+	}
+	if superseded {
+		return CheckoutReservationResult{}, ErrCheckoutPendingVerification
 	}
 
 	return CheckoutReservationResult{URL: created.URL, Reused: false}, nil
@@ -690,6 +720,9 @@ func (s *Service) RecordDailyUsageForDate(ctx context.Context, ownerID, utcDate 
 	s.mu.RUnlock()
 	rec, err := store.RecordDailyUsage(ctx, oid, dateStr, requestsDelta, unitsDelta)
 	if err != nil {
+		if errors.Is(err, ErrInvalidInput) {
+			return DailyUsageRecord{}, err
+		}
 		return DailyUsageRecord{}, wrapError(ErrStorage, "", err)
 	}
 	return rec, nil
@@ -742,14 +775,17 @@ func observeGateway(ctx context.Context, gateway PlanGateway, userID string, pre
 
 	tracked := TrackedSubscription{Kind: TrackedNone}
 	if trackedID != "" {
-		inActive := false
-		for _, sub := range active {
-			if sub.ID == trackedID {
-				inActive = true
+		var foundInActive *PlanSubscription
+		for i := range active {
+			if active[i].ID == trackedID {
+				cp := active[i]
+				foundInActive = &cp
 				break
 			}
 		}
-		if !inActive {
+		if foundInActive != nil {
+			tracked = TrackedSubscription{Kind: TrackedFound, Subscription: foundInActive}
+		} else {
 			sub, err := gateway.Subscription(ctx, trackedID)
 			if err != nil {
 				return PlanObservation{}, err
@@ -772,9 +808,25 @@ func sameBasis(a, b *PlanEntitlementRecord) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.SubscriptionID == b.SubscriptionID &&
+	return a.UserID == b.UserID &&
+		a.Plan == b.Plan &&
+		a.Lifetime == b.Lifetime &&
+		equalInt64Ptr(a.PaidUntil, b.PaidUntil) &&
+		equalInt64Ptr(a.GraceUntil, b.GraceUntil) &&
+		equalInt64Ptr(a.PaidAmount, b.PaidAmount) &&
+		a.PaidCurrency == b.PaidCurrency &&
+		a.SubscriptionID == b.SubscriptionID &&
 		a.CheckoutID == b.CheckoutID &&
-		equalInt64Ptr(a.CheckoutPendingAt, b.CheckoutPendingAt)
+		a.CheckoutPlan == b.CheckoutPlan &&
+		a.CheckoutURL == b.CheckoutURL &&
+		equalInt64Ptr(a.CheckoutExpiresAt, b.CheckoutExpiresAt) &&
+		equalInt64Ptr(a.CheckoutPendingAt, b.CheckoutPendingAt) &&
+		a.CheckoutReservationID == b.CheckoutReservationID &&
+		equalInt64Ptr(a.SyncedAt, b.SyncedAt) &&
+		a.SyncFailures == b.SyncFailures &&
+		equalInt64Ptr(a.SyncFailedAt, b.SyncFailedAt) &&
+		a.SyncError == b.SyncError &&
+		equalInt64Ptr(a.NextSyncAt, b.NextSyncAt)
 }
 
 func equalInt64Ptr(a, b *int64) bool {

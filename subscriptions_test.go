@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -433,4 +435,265 @@ func TestLaravelEntitlementAndQuotaMiddleware(t *testing.T) {
 	if r3.Code != http.StatusTooManyRequests || r3.Header().Get("Retry-After") == "" {
 		t.Fatalf("data req 3 expected 429 + Retry-After: code=%d hdr=%v", r3.Code, r3.Header())
 	}
+}
+
+type hookGateway struct {
+	mu          sync.Mutex
+	activeFn    func(ctx context.Context, userID string) ([]subscriptions.PlanSubscription, error)
+	subFn       func(ctx context.Context, subID string) (*subscriptions.PlanSubscription, error)
+	checkoutFn  func(ctx context.Context, checkoutID string) (*subscriptions.PlanCheckout, error)
+	recoverFn   func(ctx context.Context, userID string, pendingSince int64) (*subscriptions.PlanCheckout, error)
+}
+
+func (h *hookGateway) ActiveSubscriptions(ctx context.Context, userID string) ([]subscriptions.PlanSubscription, error) {
+	if h.activeFn != nil {
+		return h.activeFn(ctx, userID)
+	}
+	return nil, nil
+}
+func (h *hookGateway) Subscription(ctx context.Context, subID string) (*subscriptions.PlanSubscription, error) {
+	if h.subFn != nil {
+		return h.subFn(ctx, subID)
+	}
+	return nil, nil
+}
+func (h *hookGateway) Checkout(ctx context.Context, checkoutID string) (*subscriptions.PlanCheckout, error) {
+	if h.checkoutFn != nil {
+		return h.checkoutFn(ctx, checkoutID)
+	}
+	return nil, nil
+}
+func (h *hookGateway) RecoverCheckout(ctx context.Context, userID string, pendingSince int64) (*subscriptions.PlanCheckout, error) {
+	if h.recoverFn != nil {
+		return h.recoverFn(ctx, userID, pendingSince)
+	}
+	return nil, nil
+}
+
+func TestSecurityRegressionsLifetimeGatingLapsedCleanupConcurrencyQuotasAndOverflow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cfg := subscriptions.DefaultConfig()
+	cfg.ProProductID = "prod_pro"
+	cfg.LifetimeProductID = "prod_life"
+	cfg.GracePeriodSecs = 100
+	cfg.CheckoutReservationTTLSecs = 1
+	cfg.CheckoutStaleSecs = 60
+	svc, err := subscriptions.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	now := int64(1_750_000_000)
+
+	// 1. Incomplete/refunded/revoked/unknown lifetime purchases must NEVER grant permanent StateLifetime.
+	for _, status := range []string{"incomplete", "pending", "refunded", "revoked", "failed", "unknown_status", ""} {
+		ent := subscriptions.ResolvePlanEntitlement([]subscriptions.PlanSubscription{{
+			ID:        "sub_life_" + status,
+			ProductID: "prod_life",
+			Status:    status,
+		}}, svc.Catalog(), cfg.GracePeriodSecs, now)
+		if ent != nil {
+			t.Fatalf("lifetime status %q must not resolve to entitlement, got %+v", status, ent)
+		}
+	}
+	phasePending := subscriptions.EvaluateSubscriptionPhase(subscriptions.PlanSubscription{Status: "incomplete", Lifetime: true}, 100, now)
+	if phasePending.Kind != subscriptions.PhasePending {
+		t.Fatalf("incomplete lifetime phase = %+v, want PhasePending", phasePending)
+	}
+	phaseRefunded := subscriptions.EvaluateSubscriptionPhase(subscriptions.PlanSubscription{Status: "refunded", Lifetime: true}, 100, now)
+	if phaseRefunded.Kind != subscriptions.PhaseEnded {
+		t.Fatalf("refunded lifetime phase = %+v, want PhaseEnded", phaseRefunded)
+	}
+
+	// 2. Lapsed past_due subscription past grace ends cleanly so the user can re-subscribe.
+	pastPeriod := now - 200
+	lapsedGW := &hookGateway{
+		subFn: func(context.Context, string) (*subscriptions.PlanSubscription, error) {
+			return &subscriptions.PlanSubscription{
+				ID:               "sub_lapsed",
+				ProductID:        "prod_pro",
+				Status:           "past_due",
+				CurrentPeriodEnd: pastPeriod,
+			}, nil
+		},
+	}
+	_ = svc.UpsertEntitlement(ctx, subscriptions.PlanEntitlementRecord{
+		UserID: "u_lapsed", Plan: "pro", SubscriptionID: "sub_lapsed", PaidUntil: &pastPeriod,
+	})
+	recLapsed, err := svc.SyncPlanAt(ctx, "u_lapsed", lapsedGW, now)
+	if err != nil {
+		t.Fatalf("SyncPlanAt lapsed: %v", err)
+	}
+	if recLapsed.Plan != "free" || recLapsed.SubscriptionID != "" {
+		t.Fatalf("expected lapsed past_due sub past grace to clear to free, got %+v", recLapsed)
+	}
+	if _, err := svc.ReserveCheckoutAt(ctx, "u_lapsed", "pro", now, func(context.Context) (subscriptions.CreatedCheckout, error) {
+		return subscriptions.CreatedCheckout{ID: "co_re", URL: "https://pay.test/re", ExpiresAt: now + 300}, nil
+	}); err != nil {
+		t.Fatalf("user after lapsed sub should be able to re-subscribe: %v", err)
+	}
+
+	// 3. Missing expired open checkout (Checkout() returns nil, nil) clears once past CheckoutStaleSecs.
+	exp := now + 60
+	pend := now
+	_ = svc.UpsertEntitlement(ctx, subscriptions.PlanEntitlementRecord{
+		UserID:            "u_missing_co",
+		Plan:              "free",
+		CheckoutID:        "co_gone",
+		CheckoutPlan:      "pro",
+		CheckoutURL:       "https://pay.test/gone",
+		CheckoutExpiresAt: &exp,
+		CheckoutPendingAt: &pend,
+	})
+	recCleared, err := svc.SyncPlanAt(ctx, "u_missing_co", &hookGateway{}, now+1000)
+	if err != nil {
+		t.Fatalf("SyncPlanAt missing checkout: %v", err)
+	}
+	if recCleared.CheckoutID != "" || recCleared.CheckoutPendingAt != nil {
+		t.Fatalf("expected missing expired checkout to clear after stale window, got %+v", recCleared)
+	}
+
+	// 4. Late checkout rejection callback must NOT clear a newer reservation.
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	errACh := make(chan error, 1)
+	go func() {
+		_, err := svc.ReserveCheckoutAt(ctx, "u_race_co", "pro", 1000, func(context.Context) (subscriptions.CreatedCheckout, error) {
+			close(enteredA)
+			<-releaseA
+			return subscriptions.CreatedCheckout{}, &subscriptions.CheckoutCreateError{Kind: subscriptions.CheckoutErrRejected, Reason: "declined"}
+		})
+		errACh <- err
+	}()
+	<-enteredA
+	// Reconciliation expires A's reservation at t=1002.
+	if _, err := svc.SyncPlanAt(ctx, "u_race_co", &hookGateway{}, 1002); err != nil {
+		t.Fatalf("SyncPlanAt expire A: %v", err)
+	}
+	// B reserves at t=1003 and stays in flight.
+	enteredB := make(chan struct{})
+	releaseB := make(chan struct{})
+	errBCh := make(chan error, 1)
+	go func() {
+		_, err := svc.ReserveCheckoutAt(ctx, "u_race_co", "pro", 1003, func(context.Context) (subscriptions.CreatedCheckout, error) {
+			close(enteredB)
+			<-releaseB
+			return subscriptions.CreatedCheckout{ID: "co_B", URL: "https://pay.test/B", ExpiresAt: 2000}, nil
+		})
+		errBCh <- err
+	}()
+	<-enteredB
+	// Now A fails with CheckoutErrRejected -> must NOT clear B's reservation!
+	close(releaseA)
+	if err := <-errACh; !errors.Is(err, subscriptions.ErrCheckoutRejected) {
+		t.Fatalf("A err = %v, want ErrCheckoutRejected", err)
+	}
+	// Attempting C while B is still reserved must fail with ErrCheckoutPendingVerification.
+	if _, err := svc.ReserveCheckoutAt(ctx, "u_race_co", "pro", 1004, nil); !errors.Is(err, subscriptions.ErrCheckoutPendingVerification) {
+		t.Fatalf("expected B reservation to remain intact, got C err = %v", err)
+	}
+	close(releaseB)
+	if err := <-errBCh; err != nil {
+		t.Fatalf("B should succeed cleanly: %v", err)
+	}
+
+	// 5. Concurrent SyncPlanAt detects any record change (not just IDs) and retries instead of overwriting newer cancellation.
+	initEnd := int64(1002)
+	initGrace := int64(1102)
+	_ = svc.UpsertEntitlement(ctx, subscriptions.PlanEntitlementRecord{
+		UserID: "u_conc_sync", Plan: "pro", SubscriptionID: "sub_c", PaidUntil: &initEnd, GraceUntil: &initGrace,
+	})
+	syncAStarted := make(chan struct{})
+	syncAResume := make(chan struct{})
+	var syncACalls atomic.Int32
+	gwA := &hookGateway{
+		activeFn: func(context.Context, string) ([]subscriptions.PlanSubscription, error) {
+			n := syncACalls.Add(1)
+			if n == 1 {
+				close(syncAStarted)
+				<-syncAResume
+				return []subscriptions.PlanSubscription{{ID: "sub_c", ProductID: "prod_pro", Status: "active", CurrentPeriodEnd: 1002, CancelAtPeriodEnd: false}}, nil
+			}
+			// On retry, sees the newer CancelAtPeriodEnd: true state.
+			return []subscriptions.PlanSubscription{{ID: "sub_c", ProductID: "prod_pro", Status: "active", CurrentPeriodEnd: 1002, CancelAtPeriodEnd: true}}, nil
+		},
+	}
+	gwB := &hookGateway{
+		activeFn: func(context.Context, string) ([]subscriptions.PlanSubscription, error) {
+			return []subscriptions.PlanSubscription{{ID: "sub_c", ProductID: "prod_pro", Status: "active", CurrentPeriodEnd: 1002, CancelAtPeriodEnd: true}}, nil
+		},
+	}
+	syncADone := make(chan *subscriptions.PlanEntitlementRecord, 1)
+	go func() {
+		rec, _ := svc.SyncPlanAt(ctx, "u_conc_sync", gwA, 1000)
+		syncADone <- rec
+	}()
+	<-syncAStarted
+	if _, err := svc.SyncPlanAt(ctx, "u_conc_sync", gwB, 1001); err != nil {
+		t.Fatalf("SyncPlanAt B: %v", err)
+	}
+	close(syncAResume)
+	finalConc := <-syncADone
+	if finalConc == nil || finalConc.GraceUntil == nil || *finalConc.GraceUntil != 1002 || syncACalls.Load() < 2 {
+		t.Fatalf("stale sync A overwrote newer cancellation: rec=%+v calls=%d", finalConc, syncACalls.Load())
+	}
+
+	// 6. Out-of-order timestamps must NOT reset a live quota window.
+	if _, err := svc.ConsumeWindow(ctx, "u_ooo", "minute", 60, 2, 120); err != nil {
+		t.Fatalf("call 1 (t=120): %v", err)
+	}
+	if _, err := svc.ConsumeWindow(ctx, "u_ooo", "minute", 60, 2, 119); err != nil {
+		t.Fatalf("call 2 (t=119): %v", err)
+	}
+	if _, err := svc.ConsumeWindow(ctx, "u_ooo", "minute", 60, 2, 120); !errors.Is(err, subscriptions.ErrRateLimitExceeded) {
+		t.Fatalf("3rd call in window 120 must be rate-limited despite earlier t=119, got %v", err)
+	}
+
+	// 7. RecordDailyUsageForDate rejects int64 overflow instead of wrapping negative.
+	if _, err := svc.RecordDailyUsageForDate(ctx, "u_ovf", "2026-12-05", math.MaxInt64, math.MaxInt64); err != nil {
+		t.Fatalf("initial max usage: %v", err)
+	}
+	if _, err := svc.RecordDailyUsageForDate(ctx, "u_ovf", "2026-12-05", 1, 1); !errors.Is(err, subscriptions.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on usage overflow, got %v", err)
+	}
+
+	// 8. Raw provider error details must not be surfaced in HTTP-facing Message (while Unwrap keeps cause).
+	secretErr := errors.New("https://secret-internal.local?token=leak123")
+	_, errProv := svc.SyncPlanAt(ctx, "u_err_leak", &hookGateway{
+		activeFn: func(context.Context, string) ([]subscriptions.PlanSubscription, error) { return nil, secretErr },
+	}, now)
+	if !errors.Is(errProv, subscriptions.ErrProviderError) || !errors.Is(errProv, secretErr) {
+		t.Fatalf("expected wrapped ErrProviderError, got %v", errProv)
+	}
+	if strings.Contains(errProv.Error(), "leak123") {
+		t.Fatalf("provider error leaked raw cause in Message: %q", errProv.Error())
+	}
+
+	// 9. ClassifyPath must not treat /billing-export or /api/billing-dump as BucketBilling.
+	if b := subscriptions.ClassifyPath("/billing-export"); b.Kind != subscriptions.BucketData {
+		t.Fatalf("/billing-export misclassified as %v", b.Kind)
+	}
+	if b := subscriptions.ClassifyPath("/api/billing-dump"); b.Kind != subscriptions.BucketData {
+		t.Fatalf("/api/billing-dump misclassified as %v", b.Kind)
+	}
+	if b := subscriptions.ClassifyPath("/billing"); b.Kind != subscriptions.BucketBilling {
+		t.Fatalf("/billing misclassified as %v", b.Kind)
+	}
+
+	// 10. Concurrent PlanCatalog AddTier + reads must be race-free.
+	var catWG sync.WaitGroup
+	for i := range 8 {
+		catWG.Add(2)
+		go func(n int) {
+			defer catWG.Done()
+			svc.Catalog().AddTier(subscriptions.NewPlanTier("custom", "Custom", uint32(n+1), 100, 1000))
+		}(i)
+		go func() {
+			defer catWG.Done()
+			_, _ = svc.Catalog().LimitsFor("custom")
+			_ = svc.Catalog().PaidTiersHighestFirst()
+		}()
+	}
+	catWG.Wait()
 }

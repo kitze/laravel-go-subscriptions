@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // PlanTier defines quota, rank, and pricing metadata for a free, recurring, or lifetime tier.
@@ -46,7 +47,9 @@ func (t PlanTier) WithLifetime(lifetime bool) PlanTier {
 }
 
 // PlanCatalog maps plan slugs and provider product IDs to PlanTier definitions.
+// PlanCatalog is safe for concurrent use.
 type PlanCatalog struct {
+	mu       sync.RWMutex
 	freeSlug string
 	tiers    map[string]PlanTier
 }
@@ -90,31 +93,41 @@ func CatalogFromConfig(cfg *Config) *PlanCatalog {
 
 // AddTier inserts or replaces a tier in the catalog and returns the catalog for chaining.
 func (c *PlanCatalog) AddTier(tier PlanTier) *PlanCatalog {
+	c.mu.Lock()
 	if c.tiers == nil {
 		c.tiers = make(map[string]PlanTier)
 	}
 	c.tiers[tier.Slug] = tier
+	c.mu.Unlock()
 	return c
 }
 
 // FreeSlug returns the unsubscribed fallback tier slug.
 func (c *PlanCatalog) FreeSlug() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.freeSlug
 }
 
 // Tier looks up a tier by slug.
 func (c *PlanCatalog) Tier(slug string) (PlanTier, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	t, ok := c.tiers[slug]
 	return t, ok
 }
 
 // FreeTier returns the free fallback tier definition.
 func (c *PlanCatalog) FreeTier() PlanTier {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.tiers[c.freeSlug]
 }
 
 // IsPaidTier reports whether slug is a configured non-free tier.
 func (c *PlanCatalog) IsPaidTier(slug string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if slug == c.freeSlug {
 		return false
 	}
@@ -124,12 +137,14 @@ func (c *PlanCatalog) IsPaidTier(slug string) bool {
 
 // PaidTiersHighestFirst returns all non-free tiers ordered by descending Rank (tie-breaking by slug).
 func (c *PlanCatalog) PaidTiersHighestFirst() []PlanTier {
+	c.mu.RLock()
 	paid := make([]PlanTier, 0, len(c.tiers))
 	for _, tier := range c.tiers {
 		if tier.Slug != c.freeSlug {
 			paid = append(paid, tier)
 		}
 	}
+	c.mu.RUnlock()
 	slices.SortFunc(paid, func(a, b PlanTier) int {
 		if a.Rank != b.Rank {
 			if b.Rank > a.Rank {
@@ -154,10 +169,12 @@ func (c *PlanCatalog) TierForProduct(productID string) (PlanTier, bool) {
 
 // LimitsFor returns (minuteLimit, dayLimit) for slug, falling back to the free tier.
 func (c *PlanCatalog) LimitsFor(slug string) (int64, int64) {
+	c.mu.RLock()
 	tier, ok := c.tiers[slug]
 	if !ok {
-		tier = c.FreeTier()
+		tier = c.tiers[c.freeSlug]
 	}
+	c.mu.RUnlock()
 	return tier.MinuteLimit, tier.DayLimit
 }
 
@@ -253,14 +270,20 @@ func EvaluateSubscriptionPhase(sub PlanSubscription, gracePeriodSecs, nowSecs in
 	}
 	status := strings.TrimSpace(sub.Status)
 	if sub.Lifetime || status == "lifetime" {
-		if status == "canceled" || status == "unpaid" || status == "incomplete_expired" {
+		switch status {
+		case "active", "trialing", "paid", "succeeded", "lifetime":
+			return SubscriptionPhase{
+				Kind:       PhaseEntitled,
+				PaidUntil:  math.MaxInt64,
+				GraceUntil: math.MaxInt64,
+				Lifetime:   true,
+			}
+		case "incomplete", "pending":
+			return SubscriptionPhase{Kind: PhasePending}
+		case "canceled", "unpaid", "incomplete_expired", "refunded", "revoked", "failed":
 			return SubscriptionPhase{Kind: PhaseEnded}
-		}
-		return SubscriptionPhase{
-			Kind:       PhaseEntitled,
-			PaidUntil:  math.MaxInt64,
-			GraceUntil: math.MaxInt64,
-			Lifetime:   true,
+		default:
+			return SubscriptionPhase{Kind: PhaseUnknown}
 		}
 	}
 
@@ -388,12 +411,13 @@ type PlanEntitlementRecord struct {
 	PaidAmount        *int64 `json:"paidAmount,omitempty"`
 	PaidCurrency      string `json:"paidCurrency,omitempty"`
 	SubscriptionID    string `json:"subscriptionId,omitempty"`
-	CheckoutID        string `json:"checkoutId,omitempty"`
-	CheckoutPlan      string `json:"checkoutPlan,omitempty"`
-	CheckoutURL       string `json:"checkoutUrl,omitempty"`
-	CheckoutExpiresAt *int64 `json:"checkoutExpiresAt,omitempty"`
-	CheckoutPendingAt *int64 `json:"checkoutPendingAt,omitempty"`
-	SyncedAt          *int64 `json:"syncedAt,omitempty"`
+	CheckoutID            string `json:"checkoutId,omitempty"`
+	CheckoutPlan          string `json:"checkoutPlan,omitempty"`
+	CheckoutURL           string `json:"checkoutUrl,omitempty"`
+	CheckoutExpiresAt     *int64 `json:"checkoutExpiresAt,omitempty"`
+	CheckoutPendingAt     *int64 `json:"checkoutPendingAt,omitempty"`
+	CheckoutReservationID string `json:"checkoutReservationId,omitempty"`
+	SyncedAt              *int64 `json:"syncedAt,omitempty"`
 	SyncFailures      int32  `json:"syncFailures"`
 	SyncFailedAt      *int64 `json:"syncFailedAt,omitempty"`
 	SyncError         string `json:"syncError,omitempty"`
@@ -570,13 +594,14 @@ type EntitlementPatch struct {
 	CheckoutID        FieldPatch[string]
 	CheckoutPlan      FieldPatch[string]
 	CheckoutURL       FieldPatch[string]
-	CheckoutExpiresAt FieldPatch[int64]
-	CheckoutPendingAt FieldPatch[int64]
-	SyncedAt          FieldPatch[int64]
-	SyncFailures      *int32
-	SyncFailedAt      FieldPatch[int64]
-	SyncError         FieldPatch[string]
-	NextSyncAt        FieldPatch[int64]
+	CheckoutExpiresAt     FieldPatch[int64]
+	CheckoutPendingAt     FieldPatch[int64]
+	CheckoutReservationID FieldPatch[string]
+	SyncedAt              FieldPatch[int64]
+	SyncFailures          *int32
+	SyncFailedAt          FieldPatch[int64]
+	SyncError             FieldPatch[string]
+	NextSyncAt            FieldPatch[int64]
 }
 
 func (p *EntitlementPatch) clearCheckout() {
@@ -585,6 +610,7 @@ func (p *EntitlementPatch) clearCheckout() {
 	p.CheckoutPendingAt = ClearField[int64]()
 	p.CheckoutPlan = ClearField[string]()
 	p.CheckoutURL = ClearField[string]()
+	p.CheckoutReservationID = ClearField[string]()
 }
 
 func (p *EntitlementPatch) setFree(freeSlug string) {
@@ -618,6 +644,7 @@ func (r PlanEntitlementRecord) ApplyPatch(patch EntitlementPatch) PlanEntitlemen
 	applyStringPatch(&next.CheckoutURL, patch.CheckoutURL)
 	applyInt64Patch(&next.CheckoutExpiresAt, patch.CheckoutExpiresAt)
 	applyInt64Patch(&next.CheckoutPendingAt, patch.CheckoutPendingAt)
+	applyStringPatch(&next.CheckoutReservationID, patch.CheckoutReservationID)
 	applyInt64Patch(&next.SyncedAt, patch.SyncedAt)
 	if patch.SyncFailures != nil {
 		next.SyncFailures = *patch.SyncFailures
@@ -689,10 +716,18 @@ func evaluateSubscriptionOutcome(
 			return subOutcome{kind: subOutcomeEntitled, entitlement: ent}
 		}
 		if observed.Tracked.Subscription != nil {
-			phase := EvaluateSubscriptionPhase(*observed.Tracked.Subscription, gracePeriodSecs, nowSecs)
+			trackedSub := *observed.Tracked.Subscription
+			if tier, ok := catalog.TierForProduct(trackedSub.ProductID); ok && tier.Lifetime {
+				trackedSub.Lifetime = true
+			}
+			phase := EvaluateSubscriptionPhase(trackedSub, gracePeriodSecs, nowSecs)
 			switch phase.Kind {
 			case PhaseEnded:
 				return subOutcome{kind: subOutcomeEnded}
+			case PhaseEntitled:
+				if !phase.Lifetime && phase.GraceUntil <= nowSecs {
+					return subOutcome{kind: subOutcomeEnded}
+				}
 			case PhaseUnknown:
 				return subOutcome{
 					kind:    subOutcomeKeep,
@@ -767,9 +802,19 @@ func NextEntitlementPatch(
 	}
 
 	if observed.Checkout == nil {
-		if previous != nil && previous.CheckoutID == "" && previous.CheckoutPendingAt != nil {
-			if *previous.CheckoutPendingAt < saturatingSub(nowSecs, timings.CheckoutReservationTTLSecs) {
-				patch.clearCheckout()
+		if previous != nil {
+			if previous.CheckoutID == "" && previous.CheckoutPendingAt != nil {
+				if *previous.CheckoutPendingAt < saturatingSub(nowSecs, timings.CheckoutReservationTTLSecs) {
+					patch.clearCheckout()
+				}
+			} else if previous.CheckoutID != "" {
+				// Authoritative provider lookup returned nil for a previously open checkout:
+				// clear once past CheckoutStaleSecs so the account is never permanently blocked.
+				staleCutoff := saturatingSub(nowSecs, timings.CheckoutStaleSecs)
+				if (previous.CheckoutExpiresAt != nil && *previous.CheckoutExpiresAt < staleCutoff) ||
+					(previous.CheckoutExpiresAt == nil && previous.CheckoutPendingAt != nil && *previous.CheckoutPendingAt < staleCutoff) {
+					patch.clearCheckout()
+				}
 			}
 		}
 	} else {

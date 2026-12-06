@@ -53,8 +53,10 @@ func CustomBucket(windowKind string, durationSecs, maxRequests int64) RequestBuc
 func ClassifyPath(path string) RequestBucket {
 	trimmed := strings.TrimSpace(path)
 	if strings.HasPrefix(trimmed, "billing.") ||
-		strings.HasPrefix(trimmed, "/billing") ||
-		strings.HasPrefix(trimmed, "/api/billing") ||
+		trimmed == "/billing" ||
+		strings.HasPrefix(trimmed, "/billing/") ||
+		trimmed == "/api/billing" ||
+		strings.HasPrefix(trimmed, "/api/billing/") ||
 		trimmed == "usage" ||
 		strings.HasSuffix(trimmed, ".usage") ||
 		trimmed == "/usage" ||

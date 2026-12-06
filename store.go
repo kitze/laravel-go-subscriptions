@@ -2,6 +2,7 @@ package subscriptions
 
 import (
 	"context"
+	"math"
 	"slices"
 	"sync"
 )
@@ -33,15 +34,18 @@ type Store interface {
 
 type windowState struct {
 	windowStart int64
+	resetAt     int64
 	count       int64
 }
 
 // MemoryStore is a concurrency-safe in-memory Store implementation suitable for tests and single-node apps.
 type MemoryStore struct {
-	mu           sync.Mutex
-	entitlements map[string]PlanEntitlementRecord
-	windows      map[string]windowState
-	dailyUsage   map[string]DailyUsageRecord
+	mu              sync.Mutex
+	entitlements    map[string]PlanEntitlementRecord
+	windows         map[string]windowState
+	dailyUsage      map[string]DailyUsageRecord
+	nextWindowPrune int64
+	hasWindowPrune  bool
 }
 
 // NewMemoryStore creates a fresh in-memory Store.
@@ -173,6 +177,17 @@ func (m *MemoryStore) ConsumeDataLimit(_ context.Context, ownerID string, catalo
 }
 
 func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, windows []WindowRequest) ([]WindowLimitOutcome, error) {
+	// Opportunistically prune expired quota buckets so idle owners never leak memory indefinitely.
+	if len(m.windows) > 0 && (!m.hasWindowPrune || nowSecs >= m.nextWindowPrune || len(m.windows) >= 4096) {
+		for k, st := range m.windows {
+			if st.resetAt > 0 && st.resetAt <= nowSecs {
+				delete(m.windows, k)
+			}
+		}
+		m.nextWindowPrune = saturatingAdd(nowSecs, MinuteWindowSecs)
+		m.hasWindowPrune = true
+	}
+
 	// Phase 1: check all windows before mutating any so a rejected day cap never burns the minute cap.
 	type planned struct {
 		key         string
@@ -192,9 +207,14 @@ func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, window
 		}
 		key := ownerID + ":" + w.WindowKind
 		start, resetAt := AlignWindow(nowSecs, w.DurationSecs)
-		cur := m.windows[key]
+		cur, exists := m.windows[key]
 		nextCount := int64(1)
-		if cur.windowStart >= start {
+		if exists && cur.windowStart >= start {
+			// Never move a live window backward on slightly out-of-order request timestamps.
+			if cur.windowStart > start {
+				start = cur.windowStart
+				resetAt = saturatingAdd(start, w.DurationSecs)
+			}
 			if cur.count >= w.MaxRequests {
 				return nil, rateLimitError(w.WindowKind, w.MaxRequests, resetAt)
 			}
@@ -213,7 +233,7 @@ func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, window
 	// Phase 2: commit all updates atomically under lock.
 	outcomes := make([]WindowLimitOutcome, len(planList))
 	for i, p := range planList {
-		m.windows[p.key] = windowState{windowStart: p.windowStart, count: p.nextCount}
+		m.windows[p.key] = windowState{windowStart: p.windowStart, resetAt: p.resetAt, count: p.nextCount}
 		rem := p.limit - p.nextCount
 		if rem < 0 {
 			rem = 0
@@ -231,10 +251,16 @@ func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, window
 }
 
 func (m *MemoryStore) RecordDailyUsage(_ context.Context, ownerID, utcDate string, requestsDelta, unitsDelta int64) (DailyUsageRecord, error) {
+	if requestsDelta < 0 || unitsDelta < 0 {
+		return DailyUsageRecord{}, wrapError(ErrInvalidInput, "usage deltas must be >= 0", nil)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := ownerID + ":" + utcDate
 	rec := m.dailyUsage[key]
+	if requestsDelta > math.MaxInt64-rec.Requests || unitsDelta > math.MaxInt64-rec.Units {
+		return DailyUsageRecord{}, wrapError(ErrInvalidInput, "daily usage total would overflow int64", nil)
+	}
 	rec.OwnerID = ownerID
 	rec.UTCDate = utcDate
 	rec.Requests += requestsDelta

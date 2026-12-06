@@ -49,6 +49,9 @@ func (m RequirePlan) Handle(r *web.Request, next web.Next) *web.Response {
 	if svc == nil {
 		svc = From(r)
 	}
+	if svc == nil {
+		return web.Fail(ErrInvalidConfig)
+	}
 	if m.OwnerResolver == nil {
 		return web.Abort(http.StatusUnauthorized)
 	}
@@ -119,6 +122,9 @@ func (m EnforceQuota) Handle(r *web.Request, next web.Next) *web.Response {
 	if svc == nil {
 		svc = From(r)
 	}
+	if svc == nil {
+		return web.Fail(ErrInvalidConfig)
+	}
 	if m.OwnerResolver == nil {
 		return web.Abort(http.StatusUnauthorized)
 	}
@@ -138,7 +144,10 @@ func (m EnforceQuota) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	res := next(r)
-	if len(outcome.Windows) > 0 {
+	if res != nil && len(outcome.Windows) > 0 {
+		if res.Header == nil {
+			res.Header = make(http.Header)
+		}
 		// Expose the tightest remaining window on standard rate-limit headers.
 		tightest := outcome.Windows[0]
 		for _, w := range outcome.Windows[1:] {
