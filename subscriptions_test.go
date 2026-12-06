@@ -1,0 +1,436 @@
+package subscriptions_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/crypt"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
+
+	"github.com/kitze/laravel-go-subscriptions"
+)
+
+func newTestApp(t testing.TB, envVars map[string]string, opts laravel.Options) *laravel.App {
+	t.Helper()
+	vars := map[string]string{
+		"APP_ENV":              "testing",
+		"APP_DEBUG":            "true",
+		"APP_KEY":              crypt.GenerateKey(crypt.AES256CBC),
+		"APP_URL":              "http://localhost",
+		"CACHE_STORE":          "memory",
+		"SESSION_DRIVER":       "memory",
+		"QUEUE_CONNECTION":     "sync",
+		"OTEL_SDK_DISABLED":    "true",
+		"BROADCAST_CONNECTION": "discard",
+		"FEATURE_STORE":        "memory",
+		"MAIL_MAILER":          "log",
+	}
+	for k, v := range envVars {
+		vars[k] = v
+	}
+	env := config.NewEnv(vars)
+	opts.Env = env
+	opts.Config = config.FromEnv(env)
+	app, err := laravel.New(opts)
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	return app
+}
+
+func TestPlanResolutionGraceLifetimeAndStateMachine(t *testing.T) {
+	t.Parallel()
+
+	cfg := subscriptions.DefaultConfig()
+	cfg.ProProductID = "prod_pro"
+	cfg.LifetimeProductID = "prod_life"
+	cfg.EnterpriseProductID = "prod_ent"
+	catalog := subscriptions.CatalogFromConfig(&cfg)
+	timings := cfg.Timings()
+	now := int64(1_750_000_000)
+
+	proSub := subscriptions.PlanSubscription{
+		ID:               "sub_pro_1",
+		ProductID:        "prod_pro",
+		Status:           "active",
+		CurrentPeriodEnd: now + 3600,
+	}
+	ent := subscriptions.ResolvePlanEntitlement([]subscriptions.PlanSubscription{proSub}, catalog, timings.GracePeriodSecs, now)
+	if ent == nil || ent.Plan != "pro" || ent.PaidUntil != now+3600 || ent.GraceUntil != now+3600+timings.GracePeriodSecs {
+		t.Fatalf("unexpected pro entitlement: %+v", ent)
+	}
+
+	canceling := proSub
+	canceling.CancelAtPeriodEnd = true
+	phase := subscriptions.EvaluateSubscriptionPhase(canceling, timings.GracePeriodSecs, now)
+	if phase.Kind != subscriptions.PhaseEntitled || phase.GraceUntil != phase.PaidUntil {
+		t.Fatalf("cancel_at_period_end must not grant extra grace: %+v", phase)
+	}
+
+	lifeSub := subscriptions.PlanSubscription{
+		ID:        "sub_life_1",
+		ProductID: "prod_life",
+		Status:    "active",
+	}
+	entLife := subscriptions.ResolvePlanEntitlement([]subscriptions.PlanSubscription{proSub, lifeSub}, catalog, timings.GracePeriodSecs, now)
+	if entLife == nil || entLife.Plan != "lifetime" || !entLife.Lifetime {
+		t.Fatalf("expected lifetime to win over pro: %+v", entLife)
+	}
+
+	paidEnd := now + 100
+	graceEnd := now + 1000
+	rec := &subscriptions.PlanEntitlementRecord{
+		UserID:     "u1",
+		Plan:       "pro",
+		PaidUntil:  &paidEnd,
+		GraceUntil: &graceEnd,
+	}
+	if st := subscriptions.EvaluateEntitlement(rec, catalog, now); st.Kind != subscriptions.StatePaid || st.Plan != "pro" {
+		t.Fatalf("expected Paid, got %+v", st)
+	}
+	if st := subscriptions.EvaluateEntitlement(rec, catalog, now+200); st.Kind != subscriptions.StateGrace || !st.IsInGrace() {
+		t.Fatalf("expected Grace, got %+v", st)
+	}
+	if st := subscriptions.EvaluateEntitlement(rec, catalog, now+1000); st.Kind != subscriptions.StateFree || st.PlanSlug("free") != "free" {
+		t.Fatalf("expected Free after grace expiry, got %+v", st)
+	}
+
+	lifeRec := &subscriptions.PlanEntitlementRecord{UserID: "u2", Plan: "lifetime", Lifetime: true}
+	if st := subscriptions.EvaluateEntitlement(lifeRec, catalog, now+10_000_000_000); st.Kind != subscriptions.StateLifetime || !st.IsLifetime() {
+		t.Fatalf("expected StateLifetime, got %+v", st)
+	}
+
+	if got := subscriptions.SyncBackoffSecs(1, 300, 3600); got != 300 {
+		t.Fatalf("attempt 1 backoff = %d, want 300", got)
+	}
+	if got := subscriptions.SyncBackoffSecs(3, 300, 3600); got != 1200 {
+		t.Fatalf("attempt 3 backoff = %d, want 1200", got)
+	}
+	if got := subscriptions.SyncBackoffSecs(10, 300, 3600); got != 3600 {
+		t.Fatalf("attempt 10 backoff = %d, want 3600", got)
+	}
+}
+
+type fakeGateway struct {
+	mu      sync.Mutex
+	active  map[string][]subscriptions.PlanSubscription
+	subs    map[string]*subscriptions.PlanSubscription
+	failErr error
+}
+
+func (f *fakeGateway) ActiveSubscriptions(_ context.Context, userID string) ([]subscriptions.PlanSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return nil, f.failErr
+	}
+	return f.active[userID], nil
+}
+
+func (f *fakeGateway) Subscription(_ context.Context, subID string) (*subscriptions.PlanSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return nil, f.failErr
+	}
+	return f.subs[subID], nil
+}
+
+func (f *fakeGateway) Checkout(context.Context, string) (*subscriptions.PlanCheckout, error) {
+	return nil, nil
+}
+
+func (f *fakeGateway) RecoverCheckout(context.Context, string, int64) (*subscriptions.PlanCheckout, error) {
+	return nil, nil
+}
+
+func TestSyncCheckoutReservationAndAtomicQuotas(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cfg := subscriptions.DefaultConfig()
+	cfg.ProProductID = "prod_pro"
+	cfg.FreeMinuteLimit = 2
+	cfg.FreeDayLimit = 2
+	cfg.BillingMinuteLimit = 5
+	svc, err := subscriptions.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	now := int64(1_750_000_020)
+
+	for range 2 {
+		out, err := svc.ConsumeRequestLimitAt(ctx, "user_q", subscriptions.DataBucket(), now)
+		if err != nil || out.Plan != "free" {
+			t.Fatalf("ConsumeRequestLimitAt failed: out=%+v err=%v", out, err)
+		}
+	}
+	_, err = svc.ConsumeRequestLimitAt(ctx, "user_q", subscriptions.DataBucket(), now)
+	if !errors.Is(err, subscriptions.ErrRateLimitExceeded) {
+		t.Fatalf("expected ErrRateLimitExceeded, got %v", err)
+	}
+	_, err = svc.ConsumeRequestLimitAt(ctx, "user_q", subscriptions.DataBucket(), now+60)
+	if !errors.Is(err, subscriptions.ErrRateLimitExceeded) {
+		t.Fatalf("expected day ErrRateLimitExceeded, got %v", err)
+	}
+	if out, err := svc.ConsumeRequestLimitAt(ctx, "user_q", subscriptions.ClassifyPath("/api/billing/portal"), now); err != nil || out.Plan != "billing" {
+		t.Fatalf("billing route must stay open: out=%+v err=%v", out, err)
+	}
+
+	var providerCalls atomic.Int32
+	res1, err := svc.ReserveCheckoutAt(ctx, "user_co", "pro", now, func(context.Context) (subscriptions.CreatedCheckout, error) {
+		providerCalls.Add(1)
+		return subscriptions.CreatedCheckout{ID: "co_1", URL: "https://pay.test/co_1", ExpiresAt: now + 3600}, nil
+	})
+	if err != nil || res1.Reused || res1.URL != "https://pay.test/co_1" {
+		t.Fatalf("first checkout failed: %+v err=%v", res1, err)
+	}
+	res2, err := svc.ReserveCheckoutAt(ctx, "user_co", "pro", now+10, func(context.Context) (subscriptions.CreatedCheckout, error) {
+		providerCalls.Add(1)
+		return subscriptions.CreatedCheckout{}, nil
+	})
+	if err != nil || !res2.Reused || providerCalls.Load() != 1 {
+		t.Fatalf("expected checkout reuse: %+v err=%v calls=%d", res2, err, providerCalls.Load())
+	}
+	if _, err := svc.ReserveCheckoutAt(ctx, "user_co", "enterprise", now+10, nil); !errors.Is(err, subscriptions.ErrCheckoutPlanConflict) {
+		t.Fatalf("expected ErrCheckoutPlanConflict, got %v", err)
+	}
+
+	_, err = svc.ReserveCheckoutAt(ctx, "user_rej", "pro", now, func(context.Context) (subscriptions.CreatedCheckout, error) {
+		return subscriptions.CreatedCheckout{}, &subscriptions.CheckoutCreateError{Kind: subscriptions.CheckoutErrRejected, Reason: "bad card"}
+	})
+	if !errors.Is(err, subscriptions.ErrCheckoutRejected) {
+		t.Fatalf("expected ErrCheckoutRejected, got %v", err)
+	}
+	recRej, _ := svc.GetEntitlement(ctx, "user_rej")
+	if recRej.CheckoutState().State != subscriptions.CheckoutStateNone {
+		t.Fatalf("rejected checkout should release reservation, got %+v", recRej.CheckoutState())
+	}
+
+	_, err = svc.ReserveCheckoutAt(ctx, "user_unc", "pro", now, func(context.Context) (subscriptions.CreatedCheckout, error) {
+		return subscriptions.CreatedCheckout{}, &subscriptions.CheckoutCreateError{Kind: subscriptions.CheckoutErrUncertain, Reason: "timeout"}
+	})
+	if !errors.Is(err, subscriptions.ErrCheckoutUncertain) {
+		t.Fatalf("expected ErrCheckoutUncertain, got %v", err)
+	}
+	if _, err := svc.ReserveCheckoutAt(ctx, "user_unc", "pro", now+5, nil); !errors.Is(err, subscriptions.ErrCheckoutPendingVerification) {
+		t.Fatalf("expected ErrCheckoutPendingVerification after uncertain create, got %v", err)
+	}
+
+	gw := &fakeGateway{
+		active: map[string][]subscriptions.PlanSubscription{
+			"user_sync": {{ID: "sub_1", ProductID: "prod_pro", Status: "active", CurrentPeriodEnd: now + 7200}},
+		},
+		subs: map[string]*subscriptions.PlanSubscription{},
+	}
+	synced, err := svc.SyncPlanAt(ctx, "user_sync", gw, now)
+	if err != nil || synced == nil || synced.Plan != "pro" {
+		t.Fatalf("SyncPlanAt failed: synced=%+v err=%v", synced, err)
+	}
+	gw.failErr = errors.New("503 upstream down")
+	if _, err := svc.SyncPlanAt(ctx, "user_sync", gw, now+600); !errors.Is(err, subscriptions.ErrProviderError) {
+		t.Fatalf("expected ErrProviderError, got %v", err)
+	}
+	state, rec, err := svc.ActiveEntitlementAt(ctx, "user_sync", now+600)
+	if err != nil || state.Kind != subscriptions.StatePaid || rec.SyncFailures != 1 {
+		t.Fatalf("outage must preserve paid entitlement and record failure: state=%+v rec=%+v err=%v", state, rec, err)
+	}
+
+	u, err := svc.RecordDailyUsageForDate(ctx, "user_sync", "2026-12-05", 3, 150)
+	if err != nil || u.Requests != 3 || u.Units != 150 {
+		t.Fatalf("RecordDailyUsageForDate: %+v err=%v", u, err)
+	}
+	u2, err := svc.RecordDailyUsageForDate(ctx, "user_sync", "2026-12-05", 2, 50)
+	if err != nil || u2.Requests != 5 || u2.Units != 200 {
+		t.Fatalf("second RecordDailyUsageForDate: %+v err=%v", u2, err)
+	}
+}
+
+type fakeCustomerGW struct {
+	existing *subscriptions.ProviderCustomer
+	linked   string
+	created  bool
+}
+
+func (f *fakeCustomerGW) FindCustomerByEmail(context.Context, string) (*subscriptions.ProviderCustomer, error) {
+	return f.existing, nil
+}
+func (f *fakeCustomerGW) CreateCustomer(_ context.Context, email, externalID, _ string) (*subscriptions.ProviderCustomer, error) {
+	f.created = true
+	return &subscriptions.ProviderCustomer{ID: "cust_new", Email: email, ExternalID: externalID}, nil
+}
+func (f *fakeCustomerGW) LinkExternalID(_ context.Context, customerID, externalID string) error {
+	f.linked = customerID + ":" + externalID
+	return nil
+}
+
+func TestSharedOrgCustomerSync(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	gw := &fakeCustomerGW{existing: &subscriptions.ProviderCustomer{ID: "cust_1", Email: "a@b.com", ExternalID: "other_app_user"}}
+	out := subscriptions.SyncSharedOrgCustomer(ctx, gw, true, subscriptions.CustomerSyncUser{ID: "my_user", Email: "a@b.com"})
+	if out.Status != subscriptions.CustomerSyncSkippedForeignExternalID || gw.linked != "" {
+		t.Fatalf("foreign external_id must never be overwritten: %+v linked=%q", out, gw.linked)
+	}
+
+	gw2 := &fakeCustomerGW{existing: &subscriptions.ProviderCustomer{ID: "cust_2", Email: "a@b.com"}}
+	out2 := subscriptions.SyncSharedOrgCustomer(ctx, gw2, true, subscriptions.CustomerSyncUser{ID: "my_user", Email: "a@b.com"})
+	if out2.Status != subscriptions.CustomerSyncLinkedExisting || gw2.linked != "cust_2:my_user" {
+		t.Fatalf("expected LinkedExisting: %+v linked=%q", out2, gw2.linked)
+	}
+}
+
+func TestLaravelEntitlementAndQuotaMiddleware(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_750_000_000, 0)
+	pkg := subscriptions.New(func(cfg *subscriptions.Config) {
+		cfg.FreeMinuteLimit = 2
+		cfg.FreeDayLimit = 10
+		cfg.ProMinuteLimit = 5
+		cfg.Now = func() time.Time { return now }
+	})
+
+	ownerFromHeader := func(r *web.Request) (string, bool) {
+		id := r.Header.Get("X-User-ID")
+		return id, id != ""
+	}
+
+	app := newTestApp(t, nil, laravel.Options{
+		Packages: []laravel.Package{pkg},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Get("/pro-feature", func(r *web.Request) *web.Response {
+					state, _ := subscriptions.EntitlementFromContext(r)
+					return web.JSON(map[string]any{"plan": state.Plan, "kind": state.Kind})
+				}).Middleware(subscriptions.RequirePlan{
+					OwnerResolver: ownerFromHeader,
+					MinPlan:       "pro",
+				})
+
+				route.Get("/lifetime-only", func(r *web.Request) *web.Response {
+					state, _ := subscriptions.EntitlementFromContext(r)
+					return web.JSON(map[string]any{"plan": state.Plan, "kind": state.Kind})
+				}).Middleware(subscriptions.RequirePlan{
+					OwnerResolver: ownerFromHeader,
+					MinPlan:       "lifetime",
+				})
+
+				route.Get("/strict-no-grace", func(r *web.Request) *web.Response {
+					return web.JSON(map[string]any{"ok": true})
+				}).Middleware(subscriptions.RequirePlan{
+					OwnerResolver: ownerFromHeader,
+					MinPlan:       "pro",
+					DenyGrace:     true,
+				})
+
+				route.Get("/data", func(r *web.Request) *web.Response {
+					return web.JSON(map[string]any{"ok": true})
+				}).Middleware(subscriptions.EnforceQuota{
+					OwnerResolver: ownerFromHeader,
+				})
+			},
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/pro-page", func(r *web.Request) *web.Response {
+					return web.Text("pro content")
+				}).Middleware(subscriptions.RequirePlan{
+					OwnerResolver:  ownerFromHeader,
+					MinPlan:        "pro",
+					RejectRedirect: "/pricing",
+				})
+			},
+		},
+	})
+
+	appCtx := app.Context(context.Background())
+	svc := subscriptions.From(appCtx)
+	paidEnd := now.Unix() + 3600
+	graceEnd := now.Unix() + 86400
+	pastPaid := now.Unix() - 10
+
+	_ = svc.UpsertEntitlement(appCtx, subscriptions.PlanEntitlementRecord{
+		UserID: "u_pro", Plan: "pro", PaidUntil: &paidEnd, GraceUntil: &graceEnd,
+	})
+	_ = svc.UpsertEntitlement(appCtx, subscriptions.PlanEntitlementRecord{
+		UserID: "u_grace", Plan: "pro", PaidUntil: &pastPaid, GraceUntil: &graceEnd,
+	})
+	_ = svc.UpsertEntitlement(appCtx, subscriptions.PlanEntitlementRecord{
+		UserID: "u_life", Plan: "lifetime", Lifetime: true,
+	})
+
+	doReq := func(path, userID, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if userID != "" {
+			req.Header.Set("X-User-ID", userID)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doReq("/api/pro-feature", "", "application/json"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth status=%d, want 401", rec.Code)
+	}
+	if rec := doReq("/api/pro-feature", "u_free", "application/json"); rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("free api status=%d, want 402", rec.Code)
+	}
+	if rec := doReq("/pro-page", "u_free", "text/html"); rec.Code != http.StatusFound || rec.Header().Get("Location") != "/pricing" {
+		t.Fatalf("free web status=%d loc=%q, want 302 /pricing", rec.Code, rec.Header().Get("Location"))
+	}
+
+	rec := doReq("/api/pro-feature", "u_pro", "application/json")
+	var payload map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &payload)
+	if rec.Code != http.StatusOK || payload["plan"] != "pro" || payload["kind"] != "paid" {
+		t.Fatalf("pro api failed: code=%d body=%v", rec.Code, payload)
+	}
+	if rec := doReq("/api/lifetime-only", "u_pro", "application/json"); rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("pro on lifetime-only status=%d, want 402", rec.Code)
+	}
+
+	recG := doReq("/api/pro-feature", "u_grace", "application/json")
+	var payloadG map[string]any
+	_ = json.Unmarshal(recG.Body.Bytes(), &payloadG)
+	if recG.Code != http.StatusOK || payloadG["kind"] != "grace" {
+		t.Fatalf("grace api failed: code=%d body=%v", recG.Code, payloadG)
+	}
+	if rec := doReq("/api/strict-no-grace", "u_grace", "application/json"); rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("strict-no-grace status=%d, want 402", rec.Code)
+	}
+
+	recL := doReq("/api/lifetime-only", "u_life", "application/json")
+	var payloadL map[string]any
+	_ = json.Unmarshal(recL.Body.Bytes(), &payloadL)
+	if recL.Code != http.StatusOK || payloadL["plan"] != "lifetime" || payloadL["kind"] != "lifetime" {
+		t.Fatalf("lifetime api failed: code=%d body=%v", recL.Code, payloadL)
+	}
+
+	r1 := doReq("/api/data", "u_free", "application/json")
+	if r1.Code != http.StatusOK || r1.Header().Get("X-RateLimit-Plan") != "free" || r1.Header().Get("X-RateLimit-Remaining") != "1" {
+		t.Fatalf("data req 1 failed: code=%d hdr=%v", r1.Code, r1.Header())
+	}
+	r2 := doReq("/api/data", "u_free", "application/json")
+	if r2.Code != http.StatusOK || r2.Header().Get("X-RateLimit-Remaining") != "0" {
+		t.Fatalf("data req 2 failed: code=%d hdr=%v", r2.Code, r2.Header())
+	}
+	r3 := doReq("/api/data", "u_free", "application/json")
+	if r3.Code != http.StatusTooManyRequests || r3.Header().Get("Retry-After") == "" {
+		t.Fatalf("data req 3 expected 429 + Retry-After: code=%d hdr=%v", r3.Code, r3.Header())
+	}
+}
