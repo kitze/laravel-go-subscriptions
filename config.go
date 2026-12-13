@@ -1,31 +1,32 @@
 package subscriptions
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 )
 
 const (
-	DefaultFreePlanSlug               = "free"
-	DefaultGracePeriodSecs      int64 = 7 * 86_400 // 7 days
-	DefaultSyncIntervalSecs     int64 = 5 * 60     // 5 minutes
-	DefaultMaxSyncBackoffSecs   int64 = 60 * 60    // 1 hour
-	DefaultStaleSyncSecs        int64 = 24 * 60 * 60
-	DefaultCheckoutReserveTTL   int64 = 2 * 60 * 60
-	DefaultCheckoutStaleSecs    int64 = 24 * 60 * 60
-	DefaultBillingMinuteLimit   int64 = 30
-	DefaultFreeMinuteLimit      int64 = 120
-	DefaultFreeDayLimit         int64 = 20_000
-	DefaultProMonthlyCents      int64 = 1_200
-	DefaultProMinuteLimit       int64 = 300
-	DefaultProDayLimit          int64 = 50_000
-	DefaultLifetimeCents        int64 = 19_900
-	DefaultLifetimeMinuteLimit  int64 = 600
-	DefaultLifetimeDayLimit     int64 = 150_000
-	DefaultEnterpriseCents      int64 = 9_900
-	DefaultEnterpriseMinuteLim  int64 = 1_200
-	DefaultEnterpriseDayLim     int64 = 500_000
+	DefaultFreePlanSlug              = "free"
+	DefaultGracePeriodSecs     int64 = 7 * 86_400 // 7 days
+	DefaultSyncIntervalSecs    int64 = 5 * 60     // 5 minutes
+	DefaultMaxSyncBackoffSecs  int64 = 60 * 60    // 1 hour
+	DefaultStaleSyncSecs       int64 = 24 * 60 * 60
+	DefaultCheckoutReserveTTL  int64 = 2 * 60 * 60
+	DefaultCheckoutStaleSecs   int64 = 24 * 60 * 60
+	DefaultBillingMinuteLimit  int64 = 30
+	DefaultFreeMinuteLimit     int64 = 120
+	DefaultFreeDayLimit        int64 = 20_000
+	DefaultProMonthlyCents     int64 = 1_200
+	DefaultProMinuteLimit      int64 = 300
+	DefaultProDayLimit         int64 = 50_000
+	DefaultLifetimeCents       int64 = 19_900
+	DefaultLifetimeMinuteLimit int64 = 600
+	DefaultLifetimeDayLimit    int64 = 150_000
+	DefaultEnterpriseCents     int64 = 9_900
+	DefaultEnterpriseMinuteLim int64 = 1_200
+	DefaultEnterpriseDayLim    int64 = 500_000
 )
 
 // Config holds environment-backed settings for the subscriptions package.
@@ -58,9 +59,12 @@ type Config struct {
 	EnterpriseDayLimit     int64
 
 	// Optional programmatic overrides.
-	Catalog *PlanCatalog
-	Store   Store
-	Now     func() time.Time
+	Catalog                      *PlanCatalog
+	Store                        Store
+	Now                          func() time.Time
+	CancelCheckout               func(ctx context.Context, checkout CreatedCheckout) error
+	RequireDurableStore          bool
+	AllowMemoryStoreInProduction bool
 }
 
 // DefaultConfig returns production defaults matching laravel-rust-subscriptions

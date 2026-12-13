@@ -432,17 +432,17 @@ func TestLaravelEntitlementAndQuotaMiddleware(t *testing.T) {
 		t.Fatalf("data req 2 failed: code=%d hdr=%v", r2.Code, r2.Header())
 	}
 	r3 := doReq("/api/data", "u_free", "application/json")
-	if r3.Code != http.StatusTooManyRequests || r3.Header().Get("Retry-After") == "" {
-		t.Fatalf("data req 3 expected 429 + Retry-After: code=%d hdr=%v", r3.Code, r3.Header())
+	if r3.Code != http.StatusTooManyRequests || r3.Header().Get("Retry-After") != "20" {
+		t.Fatalf("data req 3 expected 429 + Retry-After=20 under injected clock: code=%d hdr=%v", r3.Code, r3.Header())
 	}
 }
 
 type hookGateway struct {
-	mu          sync.Mutex
-	activeFn    func(ctx context.Context, userID string) ([]subscriptions.PlanSubscription, error)
-	subFn       func(ctx context.Context, subID string) (*subscriptions.PlanSubscription, error)
-	checkoutFn  func(ctx context.Context, checkoutID string) (*subscriptions.PlanCheckout, error)
-	recoverFn   func(ctx context.Context, userID string, pendingSince int64) (*subscriptions.PlanCheckout, error)
+	mu         sync.Mutex
+	activeFn   func(ctx context.Context, userID string) ([]subscriptions.PlanSubscription, error)
+	subFn      func(ctx context.Context, subID string) (*subscriptions.PlanSubscription, error)
+	checkoutFn func(ctx context.Context, checkoutID string) (*subscriptions.PlanCheckout, error)
+	recoverFn  func(ctx context.Context, userID string, pendingSince int64) (*subscriptions.PlanCheckout, error)
 }
 
 func (h *hookGateway) ActiveSubscriptions(ctx context.Context, userID string) ([]subscriptions.PlanSubscription, error) {
@@ -637,6 +637,13 @@ func TestSecurityRegressionsLifetimeGatingLapsedCleanupConcurrencyQuotasAndOverf
 	finalConc := <-syncADone
 	if finalConc == nil || finalConc.GraceUntil == nil || *finalConc.GraceUntil != 1002 || syncACalls.Load() < 2 {
 		t.Fatalf("stale sync A overwrote newer cancellation: rec=%+v calls=%d", finalConc, syncACalls.Load())
+	}
+	if finalConc.SyncedAt == nil || *finalConc.SyncedAt < 1001 {
+		t.Fatalf("retried sync A regressed SyncedAt: %+v", finalConc.SyncedAt)
+	}
+	wantMinNextSync := int64(1001) + cfg.SyncIntervalSecs
+	if finalConc.NextSyncAt == nil || *finalConc.NextSyncAt < wantMinNextSync {
+		t.Fatalf("retried sync A regressed NextSyncAt: got=%v want>=%d", finalConc.NextSyncAt, wantMinNextSync)
 	}
 
 	// 6. Out-of-order timestamps must NOT reset a live quota window.

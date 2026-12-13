@@ -40,12 +40,13 @@ type windowState struct {
 
 // MemoryStore is a concurrency-safe in-memory Store implementation suitable for tests and single-node apps.
 type MemoryStore struct {
-	mu              sync.Mutex
-	entitlements    map[string]PlanEntitlementRecord
-	windows         map[string]windowState
-	dailyUsage      map[string]DailyUsageRecord
-	nextWindowPrune int64
-	hasWindowPrune  bool
+	mu                  sync.Mutex
+	entitlements        map[string]PlanEntitlementRecord
+	windows             map[string]windowState
+	dailyUsage          map[string]DailyUsageRecord
+	nextWindowPrune     int64
+	hasWindowPrune      bool
+	nextWindowPruneSize int
 }
 
 // NewMemoryStore creates a fresh in-memory Store.
@@ -100,7 +101,7 @@ func (m *MemoryStore) ListDueUserIDs(_ context.Context, nowSecs int64, limit int
 	defer m.mu.Unlock()
 	var candidates []PlanEntitlementRecord
 	for _, rec := range m.entitlements {
-		active := rec.SubscriptionID != "" || rec.CheckoutPendingAt != nil || rec.CheckoutID != ""
+		active := rec.SubscriptionID != "" || rec.CheckoutPendingAt != nil || rec.CheckoutID != "" || len(rec.OrphanedCheckoutIDs) > 0
 		due := rec.NextSyncAt == nil || *rec.NextSyncAt <= nowSecs
 		if active && due {
 			candidates = append(candidates, rec)
@@ -177,8 +178,13 @@ func (m *MemoryStore) ConsumeDataLimit(_ context.Context, ownerID string, catalo
 }
 
 func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, windows []WindowRequest) ([]WindowLimitOutcome, error) {
-	// Opportunistically prune expired quota buckets so idle owners never leak memory indefinitely.
-	if len(m.windows) > 0 && (!m.hasWindowPrune || nowSecs >= m.nextWindowPrune || len(m.windows) >= 4096) {
+	// Opportunistically prune expired quota buckets so idle owners never leak memory indefinitely,
+	// using an adaptive size watermark so >4096 live windows never degenerate into full-map scans per call.
+	pruneSize := m.nextWindowPruneSize
+	if pruneSize <= 0 {
+		pruneSize = 4096
+	}
+	if len(m.windows) > 0 && (!m.hasWindowPrune || nowSecs >= m.nextWindowPrune || len(m.windows) >= pruneSize) {
 		for k, st := range m.windows {
 			if st.resetAt > 0 && st.resetAt <= nowSecs {
 				delete(m.windows, k)
@@ -186,6 +192,11 @@ func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, window
 		}
 		m.nextWindowPrune = saturatingAdd(nowSecs, MinuteWindowSecs)
 		m.hasWindowPrune = true
+		nextSize := len(m.windows) * 2
+		if nextSize < 4096 {
+			nextSize = 4096
+		}
+		m.nextWindowPruneSize = nextSize
 	}
 
 	// Phase 1: check all windows before mutating any so a rejected day cap never burns the minute cap.
@@ -216,7 +227,7 @@ func (m *MemoryStore) consumeWindowsLocked(ownerID string, nowSecs int64, window
 				resetAt = saturatingAdd(start, w.DurationSecs)
 			}
 			if cur.count >= w.MaxRequests {
-				return nil, rateLimitError(w.WindowKind, w.MaxRequests, resetAt)
+				return nil, rateLimitError(w.WindowKind, w.MaxRequests, resetAt, nowSecs)
 			}
 			nextCount = cur.count + 1
 		}

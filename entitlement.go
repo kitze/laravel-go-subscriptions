@@ -330,12 +330,34 @@ type ResolvedEntitlement struct {
 	SubscriptionID string
 }
 
+func betterResolvedCandidate(cand, best *ResolvedEntitlement, nowSecs int64) bool {
+	if best == nil {
+		return true
+	}
+	if cand.Lifetime != best.Lifetime {
+		return cand.Lifetime
+	}
+	candPaid := cand.PaidUntil > nowSecs
+	bestPaid := best.PaidUntil > nowSecs
+	if candPaid != bestPaid {
+		return candPaid
+	}
+	if cand.PaidUntil != best.PaidUntil {
+		return cand.PaidUntil > best.PaidUntil
+	}
+	if cand.GraceUntil != best.GraceUntil {
+		return cand.GraceUntil > best.GraceUntil
+	}
+	return cand.SubscriptionID < best.SubscriptionID
+}
+
 // ResolvePlanEntitlement selects the highest-rank entitled tier among subs whose grace_until > nowSecs.
 func ResolvePlanEntitlement(subs []PlanSubscription, catalog *PlanCatalog, gracePeriodSecs, nowSecs int64) *ResolvedEntitlement {
 	for _, tier := range catalog.PaidTiersHighestFirst() {
 		if tier.ProductID == "" {
 			continue
 		}
+		var best *ResolvedEntitlement
 		for _, sub := range subs {
 			if sub.ProductID != tier.ProductID {
 				continue
@@ -351,7 +373,7 @@ func ResolvePlanEntitlement(subs []PlanSubscription, catalog *PlanCatalog, grace
 					v := *sub.Amount
 					amt = &v
 				}
-				return &ResolvedEntitlement{
+				cand := &ResolvedEntitlement{
 					Plan:           tier.Slug,
 					PaidUntil:      phase.PaidUntil,
 					GraceUntil:     phase.GraceUntil,
@@ -360,7 +382,13 @@ func ResolvePlanEntitlement(subs []PlanSubscription, catalog *PlanCatalog, grace
 					PaidCurrency:   sub.Currency,
 					SubscriptionID: sub.ID,
 				}
+				if betterResolvedCandidate(cand, best, nowSecs) {
+					best = cand
+				}
 			}
+		}
+		if best != nil {
+			return best
 		}
 	}
 	return nil
@@ -403,25 +431,26 @@ type CheckoutLifecycleState struct {
 
 // PlanEntitlementRecord is the persisted entitlement row for one user/account.
 type PlanEntitlementRecord struct {
-	UserID            string `json:"userId"`
-	Plan              string `json:"plan"`
-	Lifetime          bool   `json:"lifetime,omitempty"`
-	PaidUntil         *int64 `json:"paidUntil,omitempty"`
-	GraceUntil        *int64 `json:"graceUntil,omitempty"`
-	PaidAmount        *int64 `json:"paidAmount,omitempty"`
-	PaidCurrency      string `json:"paidCurrency,omitempty"`
-	SubscriptionID    string `json:"subscriptionId,omitempty"`
-	CheckoutID            string `json:"checkoutId,omitempty"`
-	CheckoutPlan          string `json:"checkoutPlan,omitempty"`
-	CheckoutURL           string `json:"checkoutUrl,omitempty"`
-	CheckoutExpiresAt     *int64 `json:"checkoutExpiresAt,omitempty"`
-	CheckoutPendingAt     *int64 `json:"checkoutPendingAt,omitempty"`
-	CheckoutReservationID string `json:"checkoutReservationId,omitempty"`
-	SyncedAt              *int64 `json:"syncedAt,omitempty"`
-	SyncFailures      int32  `json:"syncFailures"`
-	SyncFailedAt      *int64 `json:"syncFailedAt,omitempty"`
-	SyncError         string `json:"syncError,omitempty"`
-	NextSyncAt        *int64 `json:"nextSyncAt,omitempty"`
+	UserID                string   `json:"userId"`
+	Plan                  string   `json:"plan"`
+	Lifetime              bool     `json:"lifetime,omitempty"`
+	PaidUntil             *int64   `json:"paidUntil,omitempty"`
+	GraceUntil            *int64   `json:"graceUntil,omitempty"`
+	PaidAmount            *int64   `json:"paidAmount,omitempty"`
+	PaidCurrency          string   `json:"paidCurrency,omitempty"`
+	SubscriptionID        string   `json:"subscriptionId,omitempty"`
+	CheckoutID            string   `json:"checkoutId,omitempty"`
+	CheckoutPlan          string   `json:"checkoutPlan,omitempty"`
+	CheckoutURL           string   `json:"checkoutUrl,omitempty"`
+	CheckoutExpiresAt     *int64   `json:"checkoutExpiresAt,omitempty"`
+	CheckoutPendingAt     *int64   `json:"checkoutPendingAt,omitempty"`
+	CheckoutReservationID string   `json:"checkoutReservationId,omitempty"`
+	OrphanedCheckoutIDs   []string `json:"orphanedCheckoutIds,omitempty"`
+	SyncedAt              *int64   `json:"syncedAt,omitempty"`
+	SyncFailures          int32    `json:"syncFailures"`
+	SyncFailedAt          *int64   `json:"syncFailedAt,omitempty"`
+	SyncError             string   `json:"syncError,omitempty"`
+	NextSyncAt            *int64   `json:"nextSyncAt,omitempty"`
 }
 
 // NewFreeRecord returns an empty free-tier PlanEntitlementRecord for userID.
@@ -441,6 +470,7 @@ func cloneRecord(r PlanEntitlementRecord) PlanEntitlementRecord {
 	out.PaidAmount = cloneInt64Ptr(r.PaidAmount)
 	out.CheckoutExpiresAt = cloneInt64Ptr(r.CheckoutExpiresAt)
 	out.CheckoutPendingAt = cloneInt64Ptr(r.CheckoutPendingAt)
+	out.OrphanedCheckoutIDs = slices.Clone(r.OrphanedCheckoutIDs)
 	out.SyncedAt = cloneInt64Ptr(r.SyncedAt)
 	out.SyncFailedAt = cloneInt64Ptr(r.SyncFailedAt)
 	out.NextSyncAt = cloneInt64Ptr(r.NextSyncAt)
@@ -564,9 +594,9 @@ type FieldPatch[T any] struct {
 	Value T
 }
 
-func KeepField[T any]() FieldPatch[T]  { return FieldPatch[T]{Op: FieldKeep} }
+func KeepField[T any]() FieldPatch[T]   { return FieldPatch[T]{Op: FieldKeep} }
 func SetField[T any](v T) FieldPatch[T] { return FieldPatch[T]{Op: FieldSet, Value: v} }
-func ClearField[T any]() FieldPatch[T] { return FieldPatch[T]{Op: FieldClear} }
+func ClearField[T any]() FieldPatch[T]  { return FieldPatch[T]{Op: FieldClear} }
 
 func PatchFromInt64Ptr(v *int64) FieldPatch[int64] {
 	if v == nil {
@@ -584,16 +614,16 @@ func PatchFromString(v string) FieldPatch[string] {
 
 // EntitlementPatch is an atomic state transition emitted by NextEntitlementPatch.
 type EntitlementPatch struct {
-	Plan              *string
-	Lifetime          *bool
-	PaidUntil         FieldPatch[int64]
-	GraceUntil        FieldPatch[int64]
-	PaidAmount        FieldPatch[int64]
-	PaidCurrency      FieldPatch[string]
-	SubscriptionID    FieldPatch[string]
-	CheckoutID        FieldPatch[string]
-	CheckoutPlan      FieldPatch[string]
-	CheckoutURL       FieldPatch[string]
+	Plan                  *string
+	Lifetime              *bool
+	PaidUntil             FieldPatch[int64]
+	GraceUntil            FieldPatch[int64]
+	PaidAmount            FieldPatch[int64]
+	PaidCurrency          FieldPatch[string]
+	SubscriptionID        FieldPatch[string]
+	CheckoutID            FieldPatch[string]
+	CheckoutPlan          FieldPatch[string]
+	CheckoutURL           FieldPatch[string]
 	CheckoutExpiresAt     FieldPatch[int64]
 	CheckoutPendingAt     FieldPatch[int64]
 	CheckoutReservationID FieldPatch[string]
@@ -697,10 +727,17 @@ func evaluateSubscriptionOutcome(
 ) subOutcome {
 	switch observed.Tracked.Kind {
 	case TrackedMissing:
-		warning := "Tracked subscription not found in billing provider"
 		if ent := ResolvePlanEntitlement(observed.Active, catalog, gracePeriodSecs, nowSecs); ent != nil {
 			return subOutcome{kind: subOutcomeEntitled, entitlement: ent}
 		}
+		isExistingSub := previous != nil && previous.SubscriptionID != ""
+		if !isExistingSub && observed.Checkout != nil && observed.Checkout.SubscriptionID != "" {
+			return subOutcome{
+				kind:    subOutcomeKeep,
+				warning: "Newly created subscription not yet visible in billing provider",
+			}
+		}
+		warning := "Tracked subscription not found in billing provider"
 		if EvaluateEntitlement(previous, catalog, nowSecs).Kind == StateFree {
 			return subOutcome{kind: subOutcomeEnded, warning: warning}
 		}
@@ -820,8 +857,26 @@ func NextEntitlementPatch(
 	} else {
 		co := observed.Checkout
 		if co.SubscriptionID != "" {
-			patch.clearCheckout()
-			patch.SubscriptionID = SetField(co.SubscriptionID)
+			// Subscription is still pending (e.g. incomplete) or awaiting provider visibility:
+			// preserve checkout metadata until activation or recovery deadline rather than
+			// prematurely reporting CheckoutStateActive and losing the checkout URL.
+			staleCutoff := saturatingSub(nowSecs, timings.CheckoutStaleSecs)
+			stale := (co.ExpiresAt > 0 && co.ExpiresAt < staleCutoff) ||
+				(co.ExpiresAt == 0 && previous != nil && previous.CheckoutPendingAt != nil && *previous.CheckoutPendingAt < staleCutoff)
+			terminalMissing := observed.Tracked.Kind == TrackedMissing && (co.Status == "expired" || co.Status == "failed")
+			if stale || terminalMissing {
+				patch.clearCheckout()
+			} else {
+				if co.ID != "" {
+					patch.CheckoutID = SetField(co.ID)
+				}
+				if co.URL != "" {
+					patch.CheckoutURL = SetField(co.URL)
+				}
+				if co.ExpiresAt > 0 {
+					patch.CheckoutExpiresAt = SetField(co.ExpiresAt)
+				}
+			}
 		} else {
 			stale := co.ExpiresAt < saturatingSub(nowSecs, timings.CheckoutStaleSecs)
 			terminal := co.Status == "expired" || co.Status == "failed"

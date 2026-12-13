@@ -6,6 +6,7 @@ package subscriptions
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,22 @@ import (
 
 	laravel "go.laravel.com"
 )
+
+type checkoutIdempotencyCtxKey struct{}
+
+func withCheckoutIdempotencyKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, checkoutIdempotencyCtxKey{}, key)
+}
+
+// CheckoutIdempotencyKey returns the per-reservation idempotency key attached to ctx
+// inside ReserveCheckout / ReserveCheckoutAt creation callbacks.
+func CheckoutIdempotencyKey(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	key, ok := ctx.Value(checkoutIdempotencyCtxKey{}).(string)
+	return key, ok && key != ""
+}
 
 const (
 	maxSyncErrorChars    = 300
@@ -105,13 +122,13 @@ func (u *userLockMap) lock(userID string) func() {
 type Service struct {
 	configure []func(*Config)
 
-	mu        sync.RWMutex
-	cfg       Config
-	catalog   *PlanCatalog
-	timings   StateMachineTimings
-	store         Store
-	userLocks     *userLockMap
-	nowFn         func() time.Time
+	mu             sync.RWMutex
+	cfg            Config
+	catalog        *PlanCatalog
+	timings        StateMachineTimings
+	store          Store
+	userLocks      *userLockMap
+	nowFn          func() time.Time
 	reservationSeq atomic.Uint64
 }
 
@@ -162,6 +179,16 @@ func (s *Service) Register(app *laravel.Registrar) error {
 		}
 	}
 
+	appEnv := strings.ToLower(strings.TrimSpace(env.String("APP_ENV", "")))
+	if (appEnv == "production" || appEnv == "prod") && !cfg.AllowMemoryStoreInProduction {
+		if cfg.Store == nil {
+			return wrapError(ErrInvalidConfig, "production requires an explicit durable Store", nil)
+		}
+		if _, isMem := cfg.Store.(*MemoryStore); isMem {
+			return wrapError(ErrInvalidConfig, "production requires a durable Store (MemoryStore is non-durable)", nil)
+		}
+	}
+
 	if err := s.init(cfg); err != nil {
 		return err
 	}
@@ -177,6 +204,14 @@ func From(ctx context.Context) *Service {
 func (s *Service) init(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
+	}
+	if cfg.RequireDurableStore && !cfg.AllowMemoryStoreInProduction {
+		if cfg.Store == nil {
+			return wrapError(ErrInvalidConfig, "durable Store is required", nil)
+		}
+		if _, isMem := cfg.Store.(*MemoryStore); isMem {
+			return wrapError(ErrInvalidConfig, "durable Store is required (MemoryStore is non-durable)", nil)
+		}
 	}
 	catalog := cfg.Catalog
 	if catalog == nil {
@@ -319,6 +354,14 @@ func (s *Service) RecordSyncFailure(ctx context.Context, userID, message string,
 	if err != nil {
 		return err
 	}
+	return s.recordSyncFailure(ctx, uid, nil, false, message, nowSecs)
+}
+
+func (s *Service) recordSyncFailureIfBasis(ctx context.Context, uid string, previous *PlanEntitlementRecord, message string, nowSecs int64) error {
+	return s.recordSyncFailure(ctx, uid, previous, true, message, nowSecs)
+}
+
+func (s *Service) recordSyncFailure(ctx context.Context, uid string, expected *PlanEntitlementRecord, checkBasis bool, message string, nowSecs int64) error {
 	sanitized := sanitizeSyncError(message)
 	timings := s.Timings()
 
@@ -329,16 +372,23 @@ func (s *Service) RecordSyncFailure(ctx context.Context, userID, message string,
 	store := s.store
 	s.mu.RUnlock()
 
-	_, err = store.UpdateEntitlement(ctx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
+	_, err := store.UpdateEntitlement(ctx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
 		if current == nil {
 			return nil, nil
+		}
+		if checkBasis && !sameBasis(expected, current) {
+			return nil, nil
+		}
+		effectiveNow := nowSecs
+		if current.SyncedAt != nil && *current.SyncedAt > effectiveNow {
+			effectiveNow = *current.SyncedAt
 		}
 		next := cloneRecord(*current)
 		failures := next.SyncFailures + 1
 		delay := SyncBackoffSecs(failures, timings.SyncIntervalSecs, timings.MaxSyncBackoffSecs)
 		next.SyncFailures = failures
-		failedAt := nowSecs
-		nextSync := saturatingAdd(nowSecs, delay)
+		failedAt := effectiveNow
+		nextSync := saturatingAdd(effectiveNow, delay)
 		next.SyncFailedAt = &failedAt
 		next.SyncError = sanitized
 		next.NextSyncAt = &nextSync
@@ -361,6 +411,9 @@ func (s *Service) SyncPlanAt(ctx context.Context, userID string, gateway PlanGat
 	if err != nil {
 		return nil, err
 	}
+	if gateway == nil {
+		return nil, wrapError(ErrInvalidInput, "plan gateway is required", nil)
+	}
 	s.mu.RLock()
 	store := s.store
 	catalog := s.catalog
@@ -372,9 +425,17 @@ func (s *Service) SyncPlanAt(ctx context.Context, userID string, gateway PlanGat
 		if err != nil {
 			return nil, wrapError(ErrStorage, "", err)
 		}
+		effectiveNow := nowSecs
+		if previous != nil && previous.SyncedAt != nil && *previous.SyncedAt > effectiveNow {
+			effectiveNow = *previous.SyncedAt
+		}
 		observed, err := observeGateway(ctx, gateway, uid, previous)
 		if err != nil {
-			_ = s.RecordSyncFailure(ctx, uid, err.Error(), nowSecs)
+			if ctx.Err() == nil {
+				if recErr := s.recordSyncFailureIfBasis(ctx, uid, previous, err.Error(), effectiveNow); recErr != nil {
+					return nil, wrapError(ErrProviderError, "", errors.Join(err, recErr))
+				}
+			}
 			return nil, wrapError(ErrProviderError, "", err)
 		}
 
@@ -387,7 +448,11 @@ func (s *Service) SyncPlanAt(ctx context.Context, userID string, gateway PlanGat
 				retryNeeded = true
 				return nil, nil
 			}
-			patch := NextEntitlementPatch(current, observed, catalog, timings, nowSecs)
+			patchNow := effectiveNow
+			if current != nil && current.SyncedAt != nil && *current.SyncedAt > patchNow {
+				patchNow = *current.SyncedAt
+			}
+			patch := NextEntitlementPatch(current, observed, catalog, timings, patchNow)
 			if patch == nil {
 				finalRec = current
 				return nil, nil
@@ -415,7 +480,7 @@ func (s *Service) SyncPlanAt(ctx context.Context, userID string, gateway PlanGat
 		}
 	}
 
-	return s.GetEntitlement(ctx, uid)
+	return nil, ErrSyncConflict
 }
 
 // RefreshDuePlans reconciles due accounts concurrently within budget.
@@ -425,6 +490,9 @@ func (s *Service) RefreshDuePlans(ctx context.Context, gateway PlanGateway, limi
 
 // RefreshDuePlansAt is the deterministic-clock variant of RefreshDuePlans.
 func (s *Service) RefreshDuePlansAt(ctx context.Context, gateway PlanGateway, limit, concurrency int, budget time.Duration, nowSecs int64) (RefreshReport, error) {
+	if gateway == nil {
+		return RefreshReport{}, wrapError(ErrInvalidInput, "plan gateway is required", nil)
+	}
 	if limit < 1 {
 		limit = 1
 	}
@@ -438,11 +506,18 @@ func (s *Service) RefreshDuePlansAt(ctx context.Context, gateway PlanGateway, li
 		concurrency = 32
 	}
 
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if budget > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+
 	s.mu.RLock()
 	store := s.store
 	s.mu.RUnlock()
 
-	userIDs, err := store.ListDueUserIDs(ctx, nowSecs, limit)
+	userIDs, err := store.ListDueUserIDs(runCtx, nowSecs, limit)
 	if err != nil {
 		return RefreshReport{}, wrapError(ErrStorage, "", err)
 	}
@@ -450,7 +525,6 @@ func (s *Service) RefreshDuePlansAt(ctx context.Context, gateway PlanGateway, li
 		return RefreshReport{}, nil
 	}
 
-	started := time.Now()
 	jobs := make(chan string, len(userIDs))
 	for _, uid := range userIDs {
 		jobs <- uid
@@ -465,10 +539,13 @@ func (s *Service) RefreshDuePlansAt(ctx context.Context, gateway PlanGateway, li
 		go func() {
 			defer wg.Done()
 			for uid := range jobs {
-				if budget > 0 && time.Since(started) >= budget {
+				if runCtx.Err() != nil {
 					return
 				}
-				if _, err := s.SyncPlanAt(ctx, uid, gateway, nowSecs); err != nil {
+				if _, err := s.SyncPlanAt(runCtx, uid, gateway, nowSecs); err != nil {
+					if errors.Is(err, ErrSyncConflict) || (runCtx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))) {
+						continue
+					}
 					failed.Add(1)
 				} else {
 					synced.Add(1)
@@ -541,6 +618,13 @@ func (s *Service) ReserveCheckoutAt(
 				return nil, ErrCheckoutPendingVerification
 			}
 		}
+		tier, ok := catalog.Tier(slug)
+		if !ok || strings.TrimSpace(tier.ProductID) == "" {
+			return nil, wrapError(ErrPlanNotConfigured, slug, nil)
+		}
+		if create == nil {
+			return nil, wrapError(ErrInvalidInput, "checkout create callback is required", nil)
+		}
 		var next PlanEntitlementRecord
 		if current != nil {
 			next = cloneRecord(*current)
@@ -578,14 +662,17 @@ func (s *Service) ReserveCheckoutAt(
 		return true
 	}
 
-	// Phase 2: Invoke provider outside any lock.
-	created, err := create(ctx)
+	// Phase 2: Invoke provider outside any lock with a per-reservation idempotency key.
+	createCtx := withCheckoutIdempotencyKey(ctx, "sub_co_"+uid+"_"+slug+"_"+resID)
+	created, err := create(createCtx)
 	if err != nil {
 		var coErr *CheckoutCreateError
 		if errors.As(err, &coErr) && coErr.Kind == CheckoutErrRejected {
-			// Authoritative rejection -> release only our own pending reservation.
+			// Authoritative rejection -> release only our own pending reservation using a detached bounded context.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
 			unlock2 := s.userLocks.lock(uid)
-			_, _ = store.UpdateEntitlement(ctx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
+			_, cleanupErr := store.UpdateEntitlement(cleanupCtx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
 				if matchesReservation(current) {
 					next := cloneRecord(*current)
 					next.CheckoutPendingAt = nil
@@ -596,10 +683,21 @@ func (s *Service) ReserveCheckoutAt(
 				return nil, nil
 			})
 			unlock2()
-			return CheckoutReservationResult{}, wrapError(ErrCheckoutRejected, coErr.Reason, err)
+			rejErr := wrapError(ErrCheckoutRejected, coErr.Reason, err)
+			if cleanupErr != nil {
+				return CheckoutReservationResult{}, wrapError(ErrStorage, "failed to release rejected checkout reservation", errors.Join(rejErr, cleanupErr))
+			}
+			return CheckoutReservationResult{}, rejErr
 		}
 		// Uncertain error -> preserve CheckoutPendingAt for recovery sync without leaking raw provider error details.
 		return CheckoutReservationResult{}, wrapError(ErrCheckoutUncertain, "", err)
+	}
+
+	created.ID = strings.TrimSpace(created.ID)
+	created.URL = strings.TrimSpace(created.URL)
+	if created.ID == "" || created.URL == "" || created.ExpiresAt <= nowSecs {
+		// Malformed provider success -> keep reservation pending for recovery instead of persisting an unusable session.
+		return CheckoutReservationResult{}, wrapError(ErrCheckoutUncertain, "provider returned malformed checkout session", nil)
 	}
 
 	// Phase 3: Transition Reserved -> Open only if our reservation is still active.
@@ -623,6 +721,43 @@ func (s *Service) ReserveCheckoutAt(
 		return CheckoutReservationResult{}, wrapError(ErrStorage, "", err)
 	}
 	if superseded {
+		s.mu.RLock()
+		cancelCheckout := s.cfg.CancelCheckout
+		s.mu.RUnlock()
+
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+
+		var cancelErr error
+		canceled := false
+		if cancelCheckout != nil {
+			cancelErr = cancelCheckout(cleanupCtx, created)
+			canceled = cancelErr == nil
+		}
+		if !canceled {
+			// Durably record the superseded checkout ID for reconciliation so it is never silently discarded.
+			unlock4 := s.userLocks.lock(uid)
+			_, _ = store.UpdateEntitlement(cleanupCtx, uid, func(current *PlanEntitlementRecord) (*PlanEntitlementRecord, error) {
+				var next PlanEntitlementRecord
+				if current != nil {
+					next = cloneRecord(*current)
+				} else {
+					next = NewPlanRecord(uid, catalog.FreeSlug())
+				}
+				if !slices.Contains(next.OrphanedCheckoutIDs, created.ID) {
+					next.OrphanedCheckoutIDs = append(next.OrphanedCheckoutIDs, created.ID)
+				}
+				if next.NextSyncAt == nil || *next.NextSyncAt > nowSecs {
+					t := nowSecs
+					next.NextSyncAt = &t
+				}
+				return &next, nil
+			})
+			unlock4()
+		}
+		if cancelErr != nil {
+			return CheckoutReservationResult{}, wrapError(ErrCheckoutPendingVerification, "superseded checkout cancellation failed", cancelErr)
+		}
 		return CheckoutReservationResult{}, ErrCheckoutPendingVerification
 	}
 
@@ -822,6 +957,7 @@ func sameBasis(a, b *PlanEntitlementRecord) bool {
 		equalInt64Ptr(a.CheckoutExpiresAt, b.CheckoutExpiresAt) &&
 		equalInt64Ptr(a.CheckoutPendingAt, b.CheckoutPendingAt) &&
 		a.CheckoutReservationID == b.CheckoutReservationID &&
+		slices.Equal(a.OrphanedCheckoutIDs, b.OrphanedCheckoutIDs) &&
 		equalInt64Ptr(a.SyncedAt, b.SyncedAt) &&
 		a.SyncFailures == b.SyncFailures &&
 		equalInt64Ptr(a.SyncFailedAt, b.SyncFailedAt) &&

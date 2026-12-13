@@ -3,7 +3,11 @@ package subscriptions
 import (
 	"context"
 	"strings"
+	"time"
 )
+
+// DefaultCustomerSyncTimeout bounds shared-org customer sync so billing outages never stall registration indefinitely.
+const DefaultCustomerSyncTimeout = 5 * time.Second
 
 // CustomerSyncUser is the minimal identity needed for shared-organization billing customer sync.
 type CustomerSyncUser struct {
@@ -49,9 +53,14 @@ type CustomerSyncGateway interface {
 }
 
 // SyncSharedOrgCustomer links a newly signed-up user to a shared-org billing customer without ever:
-//  1. Blocking sign-up when the billing provider is unreachable.
+//  1. Blocking sign-up when the billing provider is unreachable (bounded by DefaultCustomerSyncTimeout).
 //  2. Overwriting an existing external_id belonging to another app sharing the same org.
 func SyncSharedOrgCustomer(ctx context.Context, gateway CustomerSyncGateway, enabled bool, user CustomerSyncUser) CustomerSyncOutcome {
+	return SyncSharedOrgCustomerWithTimeout(ctx, gateway, enabled, user, DefaultCustomerSyncTimeout)
+}
+
+// SyncSharedOrgCustomerWithTimeout runs shared-org customer sync bounded by timeout when timeout > 0.
+func SyncSharedOrgCustomerWithTimeout(ctx context.Context, gateway CustomerSyncGateway, enabled bool, user CustomerSyncUser, timeout time.Duration) CustomerSyncOutcome {
 	if !enabled {
 		return CustomerSyncOutcome{Status: CustomerSyncSkippedDisabled}
 	}
@@ -59,6 +68,14 @@ func SyncSharedOrgCustomer(ctx context.Context, gateway CustomerSyncGateway, ena
 	email := strings.TrimSpace(user.Email)
 	if userID == "" || email == "" || gateway == nil {
 		return CustomerSyncOutcome{Status: CustomerSyncSkippedInvalidInput}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 
 	existing, err := gateway.FindCustomerByEmail(ctx, email)
@@ -70,23 +87,30 @@ func SyncSharedOrgCustomer(ctx context.Context, gateway CustomerSyncGateway, ena
 		if err != nil {
 			return CustomerSyncOutcome{Status: CustomerSyncFailedIgnored, ErrorMessage: err.Error()}
 		}
-		return CustomerSyncOutcome{Status: CustomerSyncCreated, CustomerID: created.ID}
+		if created == nil || strings.TrimSpace(created.ID) == "" {
+			return CustomerSyncOutcome{Status: CustomerSyncFailedIgnored, ErrorMessage: "provider returned empty customer"}
+		}
+		return CustomerSyncOutcome{Status: CustomerSyncCreated, CustomerID: strings.TrimSpace(created.ID)}
+	}
+	existingID := strings.TrimSpace(existing.ID)
+	if existingID == "" {
+		return CustomerSyncOutcome{Status: CustomerSyncFailedIgnored, ErrorMessage: "provider returned customer without id"}
 	}
 
 	ext := strings.TrimSpace(existing.ExternalID)
 	if ext != "" {
 		if ext == userID {
-			return CustomerSyncOutcome{Status: CustomerSyncAlreadyLinked, CustomerID: existing.ID}
+			return CustomerSyncOutcome{Status: CustomerSyncAlreadyLinked, CustomerID: existingID}
 		}
 		return CustomerSyncOutcome{
 			Status:             CustomerSyncSkippedForeignExternalID,
-			CustomerID:         existing.ID,
+			CustomerID:         existingID,
 			ExistingExternalID: ext,
 		}
 	}
 
-	if err := gateway.LinkExternalID(ctx, existing.ID, userID); err != nil {
+	if err := gateway.LinkExternalID(ctx, existingID, userID); err != nil {
 		return CustomerSyncOutcome{Status: CustomerSyncFailedIgnored, ErrorMessage: err.Error()}
 	}
-	return CustomerSyncOutcome{Status: CustomerSyncLinkedExisting, CustomerID: existing.ID}
+	return CustomerSyncOutcome{Status: CustomerSyncLinkedExisting, CustomerID: existingID}
 }
